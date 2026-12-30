@@ -1,5 +1,5 @@
-# Compiled binary if you run `go build ./cmd/norm` in the repo root
-/norm
+# Compiled binaries directory (do not ignore the norm/ Go package)
+/bin/
 
 # Temporary files used by draft-commit
 /commit.diff
