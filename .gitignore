@@ -1,0 +1,13 @@
+# Compiled binary if you run `go build ./cmd/norm` in the repo root
+/norm
+
+# Temporary files used by draft-commit
+/commit.diff
+/commit.draft
+
+# Local caches / spikes
+/.epg-cache/
+/.spikes/
+*.db
+*.db-shm
+*.db-wal
