@@ -1,6 +1,7 @@
 package norm
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -258,11 +259,15 @@ func Compile(ctx context.Context, in CompileInput) (CompileReport, error) {
 		}
 	}
 
-	allMigrations := make([]MigrationFile, 0, len(existingMigrations)+1)
-	allMigrations = append(allMigrations, existingMigrations...)
+	// baseMigrations is the clean starting point for every attempt:
+	// existing migrations plus the optional schema migration. A failed
+	// attempt's paired ProcSQL must never leak into this slice.
+	baseMigrations := make([]MigrationFile, 0, len(existingMigrations)+1)
+	baseMigrations = append(baseMigrations, existingMigrations...)
 	if newMigration != nil {
-		allMigrations = append(allMigrations, *newMigration)
+		baseMigrations = append(baseMigrations, *newMigration)
 	}
+	allMigrations := baseMigrations
 
 	useLowerer := NeedsLowerer(spec, opts.Target)
 	if useLowerer && in.Lowerer == nil {
@@ -279,10 +284,16 @@ func Compile(ctx context.Context, in CompileInput) (CompileReport, error) {
 		verifyRes      VerifyResult
 		attempts       int
 		feedback       string
+		procMigration  *MigrationFile
 	)
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		attempts = attempt
+		// Fresh per-attempt state so a failed attempt's ProcSQL never leaks.
+		procMigration = nil
+		attemptMigrations := make([]MigrationFile, 0, len(baseMigrations)+1)
+		attemptMigrations = append(attemptMigrations, baseMigrations...)
+		allMigrations = attemptMigrations
 
 		var rawStore []byte
 		if useLowerer {
@@ -295,15 +306,41 @@ func Compile(ctx context.Context, in CompileInput) (CompileReport, error) {
 				Target:       opts.Target,
 				Spec:         spec,
 				Diff:         diff,
-				Migrations:   allMigrations,
+				Migrations:   baseMigrations,
 				StorePackage: opts.StorePackage,
 				DialectRules: engine.DialectRules(spec),
 				Attempt:      attempt,
+				Capabilities: engine.Capabilities(),
 			})
 			if err != nil {
 				return CompileReport{}, fmt.Errorf("lowerer attempt %d failed: %w", attempt, err)
 			}
 			rawStore = lowRes.StoreGo
+			if len(bytes.TrimSpace(lowRes.ProcSQL)) > 0 {
+				if !engine.Capabilities().SupportsStoredFunctions {
+					return CompileReport{}, fmt.Errorf("lowerer returned ProcSQL (stored function SQL) on attempt %d, but target engine %q does not support stored functions (SupportsStoredFunctions is false); remove the paired sql block or choose a stored-functions engine", attempt, opts.Target)
+				}
+				nextNum := max(maxNumericPrefix(baseMigrations), len(baseMigrations)) + 1
+				hasPriorProc := false
+				for _, m := range existingMigrations {
+					if strings.HasSuffix(m.Name, "_procs.sql") || strings.HasSuffix(m.Name, "_update_procs.sql") {
+						hasPriorProc = true
+						break
+					}
+				}
+				procName := fmt.Sprintf("%04d_procs.sql", nextNum)
+				if hasPriorProc {
+					procName = fmt.Sprintf("%04d_update_procs.sql", nextNum)
+				}
+				trimmed := bytes.TrimSpace(lowRes.ProcSQL)
+				procBytes := make([]byte, len(trimmed)+1)
+				copy(procBytes, trimmed)
+				procBytes[len(trimmed)] = '\n'
+				pm := MigrationFile{Name: procName, Content: procBytes}
+				procMigration = &pm
+				attemptMigrations = append(attemptMigrations, pm)
+				allMigrations = attemptMigrations
+			}
 		} else {
 			rawStore, err = engine.EmitDeterministicStore(spec, opts.StorePackage)
 			if err != nil {
@@ -333,7 +370,7 @@ func Compile(ctx context.Context, in CompileInput) (CompileReport, error) {
 			Diff:     diff,
 			Artifacts: ArtifactSet{
 				StoreGo:            formatted,
-				Migrations:         allMigrations,
+				Migrations:         attemptMigrations,
 				ExistingMigrations: existingMigrations,
 			},
 			Dir:          in.Dir,
@@ -362,6 +399,13 @@ func Compile(ctx context.Context, in CompileInput) (CompileReport, error) {
 			return CompileReport{}, err
 		}
 		written = append(written, filepath.Join("migrations", newMigration.Name))
+	}
+	if procMigration != nil {
+		migPath := filepath.Join(migrationsDir, procMigration.Name)
+		if err := writeFileAtomic(migPath, procMigration.Content); err != nil {
+			return CompileReport{}, err
+		}
+		written = append(written, filepath.Join("migrations", procMigration.Name))
 	}
 
 	if err := writeFileAtomic(storePath, formattedStore); err != nil {
@@ -608,6 +652,26 @@ func isCacheValid(lock *SchemaLock, manifest *Manifest, spec Spec, specHash, tar
 		}
 	}
 	return true
+}
+
+// maxNumericPrefix returns the largest leading numeric prefix (digits
+// before the first '_') among migration filenames, or 0 if none parse.
+func maxNumericPrefix(migs []MigrationFile) int {
+	max := 0
+	for _, m := range migs {
+		prefix, _, found := strings.Cut(m.Name, "_")
+		if !found || prefix == "" {
+			continue
+		}
+		n, err := strconv.Atoi(prefix)
+		if err != nil {
+			continue
+		}
+		if n > max {
+			max = n
+		}
+	}
+	return max
 }
 
 func readMigrationsDir(dir string) ([]MigrationFile, error) {

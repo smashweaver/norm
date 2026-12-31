@@ -2,6 +2,7 @@ package sqlsplit_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/smashweaver/norm/internal/sqlsplit"
@@ -152,6 +153,121 @@ func TestSplitBeginWithComment(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("Split mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestSplitDollarQuotedFunction(t *testing.T) {
+	input := "CREATE OR REPLACE FUNCTION f() RETURNS void AS $$ BEGIN INSERT INTO t VALUES ('a;b'); END; $$ LANGUAGE plpgsql;\nSELECT 1;"
+	got, err := sqlsplit.Split(input)
+	if err != nil {
+		t.Fatalf("Split returned unexpected error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %q", len(got), got)
+	}
+	want0 := "CREATE OR REPLACE FUNCTION f() RETURNS void AS $$ BEGIN INSERT INTO t VALUES ('a;b'); END; $$ LANGUAGE plpgsql"
+	if got[0] != want0 {
+		t.Fatalf("statement 0 mismatch:\n got: %q\nwant: %q", got[0], want0)
+	}
+	if got[1] != "SELECT 1" {
+		t.Fatalf("statement 1 mismatch: %q", got[1])
+	}
+}
+
+func TestSplitDollarQuotedTaggedAndNested(t *testing.T) {
+	input := "CREATE FUNCTION g() RETURNS void AS $func$ BEGIN PERFORM $$ inner; 'q' -- c\n /* x */ ; END; $func$ LANGUAGE plpgsql;\nSELECT 2;"
+	got, err := sqlsplit.Split(input)
+	if err != nil {
+		t.Fatalf("Split returned unexpected error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("expected 2 statements, got %d: %q", len(got), got)
+	}
+	if !strings.Contains(got[0], "$func$ BEGIN PERFORM $$ inner;") || !strings.Contains(got[0], "$func$ LANGUAGE plpgsql") {
+		t.Fatalf("tagged dollar block not preserved intact: %q", got[0])
+	}
+	// Nested $$ inside $outer$ must not close the outer block.
+	input2 := "SELECT $outer$ a $$ b; c $outer$;\nSELECT 3;"
+	got2, err := sqlsplit.Split(input2)
+	if err != nil {
+		t.Fatalf("Split nested returned unexpected error: %v", err)
+	}
+	if len(got2) != 2 {
+		t.Fatalf("nested: expected 2 statements, got %d: %q", len(got2), got2)
+	}
+	if got2[0] != "SELECT $outer$ a $$ b; c $outer$" {
+		t.Fatalf("nested statement mismatch: %q", got2[0])
+	}
+}
+
+func TestSplitPositionalParamsUntouched(t *testing.T) {
+	input := "SELECT * FROM t WHERE a = $1 AND b = $2;\nSELECT $2, $10;"
+	got, err := sqlsplit.Split(input)
+	if err != nil {
+		t.Fatalf("Split returned unexpected error: %v", err)
+	}
+	want := []string{"SELECT * FROM t WHERE a = $1 AND b = $2", "SELECT $2, $10"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("Split mismatch:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+func TestSplitUnterminatedDollarQuote(t *testing.T) {
+	_, err := sqlsplit.Split("CREATE FUNCTION f() RETURNS void AS $$ BEGIN END; LANGUAGE plpgsql;")
+	if err == nil {
+		t.Fatal("expected error for unterminated $$ block, got nil")
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "dollar") {
+		t.Fatalf("error should mention dollar-quote, got: %v", err)
+	}
+	_, err = sqlsplit.Split("SELECT $outer$ never closed;")
+	if err == nil {
+		t.Fatal("expected error for unterminated $outer$ block, got nil")
+	}
+	// Case-sensitive closing tag: $Func$ ... $func$ is unterminated.
+	_, err = sqlsplit.Split("SELECT $Func$ x $func$;")
+	if err == nil {
+		t.Fatal("expected error for case-mismatched dollar-quote closing tag, got nil")
+	}
+}
+
+func TestSplitDollarInsideUnquotedIdentifiers(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{
+			name:  "dollar inside identifier",
+			input: "SELECT foo$bar$baz FROM t;",
+			want:  []string{"SELECT foo$bar$baz FROM t"},
+		},
+		{
+			name:  "two statements with dollars in identifiers",
+			input: "SELECT a$b$c; SELECT d$b$e;",
+			want:  []string{"SELECT a$b$c", "SELECT d$b$e"},
+		},
+		{
+			name:  "trailing double dollar identifiers",
+			input: "SELECT foo$$; SELECT bar$$;",
+			want:  []string{"SELECT foo$$", "SELECT bar$$"},
+		},
+		{
+			name:  "adjacent dollar quoted literals",
+			input: "SELECT $$a$$$$b$$;",
+			want:  []string{"SELECT $$a$$$$b$$"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := sqlsplit.Split(tc.input)
+			if err != nil {
+				t.Fatalf("Split returned unexpected error: %v", err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("Split mismatch:\n got: %q\nwant: %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -106,6 +106,7 @@ type Operation struct {
 	Returns     []Param  `json:"returns,omitempty"`
 	Targets     []string `json:"targets,omitempty"`
 	Custom      bool     `json:"custom,omitempty"`
+	Errors      []string `json:"errors,omitempty"`
 }
 
 // AppliesToTarget reports whether the operation targets the given engine name.
@@ -383,6 +384,16 @@ func ValidateSpec(spec Spec) error {
 			if _, ok := validTypes[r.Type]; !ok {
 				return fmt.Errorf("operation %q return %q has unknown type %q", opName, r.Name, r.Type)
 			}
+		}
+		seenErrors := make(map[string]struct{}, len(op.Errors))
+		for _, errName := range op.Errors {
+			if !IsValidIdentifier(errName) {
+				return fmt.Errorf("operation %q has invalid error identifier %q", opName, errName)
+			}
+			if _, dup := seenErrors[errName]; dup {
+				return fmt.Errorf("operation %q has duplicate error %q", opName, errName)
+			}
+			seenErrors[errName] = struct{}{}
 		}
 		for _, target := range op.Targets {
 			if !IsValidIdentifier(target) {

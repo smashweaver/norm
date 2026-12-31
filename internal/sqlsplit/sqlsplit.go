@@ -10,7 +10,8 @@ import (
 // Split splits sql into individual trimmed, non-empty statements without
 // trailing semicolons. It ignores semicolons inside single-quoted strings,
 // double-quoted identifiers, backtick/bracket identifiers, -- line comments,
-// /* ... */ block comments, and BEGIN ... END trigger blocks.
+// /* ... */ block comments, dollar-quoted strings ($$ ... $$ and
+// $tag$ ... $tag$), and BEGIN ... END trigger blocks.
 func Split(sql string) ([]string, error) {
 	var (
 		stmts      []string
@@ -59,6 +60,25 @@ func Split(sql string) ([]string, error) {
 				buf.WriteByte(' ')
 			}
 			continue
+		}
+
+		// Dollar-quoted string: $$ ... $$ or $tag$ ... $tag$ where tag
+		// matches ^[A-Za-z_][A-Za-z0-9_]*$ (case-sensitive closing).
+		// Everything inside is opaque. Positional parameters ($1, $2)
+		// are not dollar-quote openers.
+		if ch == '$' {
+			if delim, ok := dollarQuoteDelim(sql, i); ok {
+				buf.WriteString(delim)
+				i += len(delim)
+				idx := strings.Index(sql[i:], delim)
+				if idx < 0 {
+					return nil, fmt.Errorf("unterminated dollar-quoted block %s in SQL script", delim)
+				}
+				end := i + idx + len(delim)
+				buf.WriteString(sql[i:end])
+				i = end
+				continue
+			}
 		}
 
 		// Single-quoted string literal ('...' with '' escape).
@@ -168,7 +188,7 @@ func Split(sql string) ([]string, error) {
 		if isWordStart(ch) {
 			start := i
 			i++
-			for i < n && isWordPart(sql[i]) {
+			for i < n && (isWordPart(sql[i]) || sql[i] == '$') {
 				i++
 			}
 			word := sql[start:i]
@@ -207,6 +227,27 @@ func Split(sql string) ([]string, error) {
 
 	flush()
 	return stmts, nil
+}
+
+// dollarQuoteDelim reports whether sql[i:] opens a dollar-quoted string and
+// returns its delimiter ($$ or $tag$).
+func dollarQuoteDelim(sql string, i int) (string, bool) {
+	n := len(sql)
+	if i+1 < n && sql[i+1] == '$' {
+		return "$$", true
+	}
+	j := i + 1
+	if j >= n || !isWordStart(sql[j]) {
+		return "", false
+	}
+	j++
+	for j < n && isWordPart(sql[j]) {
+		j++
+	}
+	if j < n && sql[j] == '$' {
+		return sql[i : j+1], true
+	}
+	return "", false
 }
 
 func isWordStart(b byte) bool {

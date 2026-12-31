@@ -62,8 +62,10 @@ func (c *CmdLowerer) Lower(ctx context.Context, req norm.LowerRequest) (norm.Low
 		return norm.LowerResult{}, fmt.Errorf("lowerer command produced empty stdout")
 	}
 
+	storeGo, procSQL := extractPairedSource(out, req.Capabilities.SupportsStoredFunctions)
 	return norm.LowerResult{
-		StoreGo: extractGoSource(out),
+		StoreGo: storeGo,
+		ProcSQL: procSQL,
 		Model:   args[0],
 	}, nil
 }

@@ -11,7 +11,6 @@ import (
 	"net/http"
 	"os"
 	"path"
-	"regexp"
 	"strings"
 	"time"
 
@@ -22,11 +21,6 @@ const (
 	defaultAPIBase     = "https://api.openai.com/v1"
 	defaultHTTPTimeout = 120 * time.Second
 	maxErrorBodyBytes  = 512
-)
-
-var (
-	goFenceRe      = regexp.MustCompile("(?s)```(?:go|golang)\\s*\\r?\\n(.*?)```")
-	genericFenceRe = regexp.MustCompile("(?s)```\\s*\\r?\\n(.*?)```")
 )
 
 // HTTPConfig configures the OpenAI-compatible chat-completions HTTPLowerer.
@@ -107,12 +101,17 @@ func (h *HTTPLowerer) Lower(ctx context.Context, req norm.LowerRequest) (norm.Lo
 
 	prompt := buildPrompt(ctx, req)
 
+	systemContent := "You are a Go code generator for norm. Return only valid, self-contained Go source code for the requested store package using only the Go standard library. Never import third-party packages, database drivers, or norm. Never call panic()."
+	if req.Capabilities.SupportsStoredFunctions {
+		systemContent = "You are a Go and SQL code generator for norm. This target supports stored functions: return a paired ```sql fenced block containing CREATE OR REPLACE FUNCTION stored-function SQL alongside a ```go fenced block containing valid, self-contained, stdlib-only Go source code for the requested store package. Never import third-party packages, database drivers, or norm. Never call panic()."
+	}
+
 	payload := chatCompletionRequest{
 		Model: h.cfg.Model,
 		Messages: []chatMessage{
 			{
 				Role:    "system",
-				Content: "You are a Go code generator for norm. Return only valid, self-contained Go source code for the requested store package using only the Go standard library. Never import third-party packages, database drivers, or norm. Never call panic().",
+				Content: systemContent,
 			},
 			{
 				Role:    "user",
@@ -178,8 +177,10 @@ func (h *HTTPLowerer) Lower(ctx context.Context, req norm.LowerRequest) (norm.Lo
 		model = h.cfg.Model
 	}
 
+	storeGo, procSQL := extractPairedSource(content, req.Capabilities.SupportsStoredFunctions)
 	return norm.LowerResult{
-		StoreGo: extractGoSource(content),
+		StoreGo: storeGo,
+		ProcSQL: procSQL,
 		Model:   model,
 	}, nil
 }
@@ -214,9 +215,18 @@ func buildPrompt(ctx context.Context, req norm.LowerRequest) string {
 		}
 	}
 
+	if req.Capabilities.SupportsStoredFunctions {
+		b.WriteString("\n## Output Format\n")
+		b.WriteString("This target supports stored functions. Return a paired ```sql fenced block containing CREATE OR REPLACE FUNCTION stored-function SQL alongside a ```go fenced block containing the stdlib-only Go wrapper that calls the stored function in a single round-trip.\n")
+	}
+
 	if feedback, ok := norm.FeedbackFromContext(ctx); ok {
 		b.WriteString("\n## Verifier Feedback From Previous Attempt\n")
-		b.WriteString("Fix the following verification failure in your regenerated store.go:\n")
+		if req.Capabilities.SupportsStoredFunctions {
+			b.WriteString("Fix the following verification failure in your regenerated SQL and store.go:\n")
+		} else {
+			b.WriteString("Fix the following verification failure in your regenerated store.go:\n")
+		}
 		b.WriteString(feedback)
 		b.WriteByte('\n')
 	}
@@ -224,12 +234,115 @@ func buildPrompt(ctx context.Context, req norm.LowerRequest) string {
 	return b.String()
 }
 
+// extractPairedSource extracts the Go block into StoreGo and, only when the
+// target supports stored functions, all paired ```sql blocks into ProcSQL.
+// Extraction is line-based so prose and inline triple backticks never span
+// neighbouring fenced blocks.
+func extractPairedSource(content string, supportsStoredFunctions bool) (storeGo []byte, procSQL []byte) {
+	blocks := parseFencedBlocks(content)
+	if len(blocks) == 0 {
+		storeGo = []byte(content)
+	} else {
+		var goBlock, untaggedBlock *fencedBlock
+		for i := range blocks {
+			switch blocks[i].tag {
+			case "go", "golang":
+				if goBlock == nil {
+					goBlock = &blocks[i]
+				}
+			case "":
+				if untaggedBlock == nil {
+					untaggedBlock = &blocks[i]
+				}
+			}
+		}
+		switch {
+		case goBlock != nil:
+			storeGo = []byte(goBlock.content)
+		case untaggedBlock != nil:
+			storeGo = []byte(untaggedBlock.content)
+		default:
+			// Fenced blocks exist but none is Go or untagged (e.g. only sql);
+			// do not fall back to raw content.
+			storeGo = nil
+		}
+	}
+	if !supportsStoredFunctions {
+		return storeGo, nil
+	}
+	var sqlParts []string
+	for _, b := range blocks {
+		if b.tag == "sql" {
+			if trimmed := strings.TrimSpace(b.content); trimmed != "" {
+				sqlParts = append(sqlParts, trimmed)
+			}
+		}
+	}
+	if len(sqlParts) > 0 {
+		procSQL = []byte(strings.Join(sqlParts, "\n\n"))
+	}
+	return storeGo, procSQL
+}
+
 func extractGoSource(content string) []byte {
-	if match := goFenceRe.FindStringSubmatch(content); len(match) == 2 {
-		return []byte(match[1])
+	storeGo, _ := extractPairedSource(content, false)
+	return storeGo
+}
+
+type fencedBlock struct {
+	tag     string // lower-cased first word of info string, "" if untagged
+	content string
+}
+
+// parseFencedBlocks parses Markdown fenced blocks line by line. A fence
+// opens only on a line whose trimmed content starts with ``` (allowing
+// optional leading spaces), and closes only on a line whose trimmed
+// content is nothing but backticks at least as long as the opening fence.
+func parseFencedBlocks(content string) []fencedBlock {
+	var blocks []fencedBlock
+	var (
+		inFence  bool
+		openLen  int
+		openTag  string
+		curLines []string
+	)
+	flush := func() {
+		blocks = append(blocks, fencedBlock{tag: openTag, content: strings.Join(curLines, "\n")})
+		curLines = nil
 	}
-	if match := genericFenceRe.FindStringSubmatch(content); len(match) == 2 {
-		return []byte(match[1])
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if !inFence {
+			if !strings.HasPrefix(trimmed, "```") {
+				continue
+			}
+			openLen = 0
+			for openLen < len(trimmed) && trimmed[openLen] == '`' {
+				openLen++
+			}
+			info := strings.TrimSpace(trimmed[openLen:])
+			openTag = ""
+			if info != "" {
+				openTag = strings.ToLower(strings.Fields(info)[0])
+			}
+			inFence = true
+			curLines = nil
+			continue
+		}
+		// Inside a fence: close only on a backtick-only line at least as
+		// long as the opening fence (no trailing info string).
+		if len(trimmed) >= openLen && trimmed != "" && strings.Trim(trimmed, "`") == "" {
+			flush()
+			inFence = false
+			openTag = ""
+			openLen = 0
+			continue
+		}
+		curLines = append(curLines, line)
 	}
-	return []byte(content)
+	if inFence {
+		flush()
+	}
+	return blocks
 }

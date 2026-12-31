@@ -143,11 +143,13 @@ type LowerRequest struct {
 	StorePackage string
 	DialectRules string
 	Attempt      int
+	Capabilities Capabilities
 }
 
 // LowerResult contains generated Go store source returned by a Lowerer.
 type LowerResult struct {
 	StoreGo []byte
+	ProcSQL []byte
 	Model   string
 }
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -369,6 +370,196 @@ func TestCmdLowererNonZeroExit(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "boom from lowerer") {
 		t.Fatalf("expected stderr in error, got: %v", err)
+	}
+}
+
+const pairedSQLBlock = "CREATE OR REPLACE FUNCTION transfer_money() RETURNS void AS $$ BEGIN RAISE NOTICE 'x;y'; END; $$ LANGUAGE plpgsql;"
+const pairedGoBlock = "package store\n\ntype Store struct{}"
+
+func pairedContent() string {
+	return "Stored functions:\n\n```sql\n" + pairedSQLBlock + "\n```\n\nWrapper:\n\n```go\n" + pairedGoBlock + "\n```\n"
+}
+
+func postgresLowerRequest(supports bool) norm.LowerRequest {
+	req := sampleLowerRequest()
+	req.Target = "postgres"
+	req.Capabilities = norm.Capabilities{SupportsStoredFunctions: supports}
+	return req
+}
+
+func TestHTTPLowererPairedSQLAndGoExtraction(t *testing.T) {
+	t.Parallel()
+	var gotReq capturedChatRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(body, &gotReq)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "test-model",
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": pairedContent()}}},
+		})
+	}))
+	defer srv.Close()
+	l := NewHTTPLowerer(HTTPConfig{APIBase: srv.URL, APIKey: "sk-test", Model: "test-model"})
+	res, err := l.Lower(context.Background(), postgresLowerRequest(true))
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+	if strings.TrimSpace(string(res.ProcSQL)) != pairedSQLBlock {
+		t.Fatalf("ProcSQL mismatch:\n got: %q\nwant: %q", string(res.ProcSQL), pairedSQLBlock)
+	}
+	if strings.TrimSpace(string(res.StoreGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo mismatch:\n got: %q\nwant: %q", string(res.StoreGo), pairedGoBlock)
+	}
+	var combined strings.Builder
+	for _, m := range gotReq.Messages {
+		combined.WriteString(m.Content)
+		combined.WriteByte('\n')
+	}
+	prompt := combined.String()
+	for _, needle := range []string{"```sql", "```go", "CREATE OR REPLACE FUNCTION", "stored"} {
+		if !strings.Contains(strings.ToLower(prompt), strings.ToLower(needle)) {
+			t.Errorf("paired prompt missing %q:\n%s", needle, prompt)
+		}
+	}
+}
+
+func TestHTTPLowererGoOnlyWhenNoStoredFunctions(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model":   "test-model",
+			"choices": []map[string]any{{"message": map[string]string{"role": "assistant", "content": pairedContent()}}},
+		})
+	}))
+	defer srv.Close()
+	l := NewHTTPLowerer(HTTPConfig{APIBase: srv.URL, APIKey: "sk-test", Model: "test-model"})
+	res, err := l.Lower(context.Background(), postgresLowerRequest(false))
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+	if len(res.ProcSQL) != 0 {
+		t.Fatalf("ProcSQL = %q, want nil/empty when SupportsStoredFunctions=false", string(res.ProcSQL))
+	}
+	if strings.TrimSpace(string(res.StoreGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo mismatch:\n got: %q\nwant: %q", string(res.StoreGo), pairedGoBlock)
+	}
+}
+
+func writePairedScript(t *testing.T, suffix string) string {
+	t.Helper()
+	path := t.TempDir() + suffix
+	script := "#!/bin/sh\ncat >/dev/null\ncat <<'PAIR_EOF'\n" + pairedContent() + "PAIR_EOF\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatalf("write script: %v", err)
+	}
+	return "sh " + path
+}
+
+func TestCmdLowererPairedSQLAndGoExtraction(t *testing.T) {
+	t.Parallel()
+	cmd := NewCmdLowerer(writePairedScript(t, "/paired.sh"))
+	res, err := cmd.Lower(context.Background(), postgresLowerRequest(true))
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+	if strings.TrimSpace(string(res.ProcSQL)) != pairedSQLBlock {
+		t.Fatalf("ProcSQL mismatch:\n got: %q\nwant: %q", string(res.ProcSQL), pairedSQLBlock)
+	}
+	if strings.TrimSpace(string(res.StoreGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo mismatch:\n got: %q\nwant: %q", string(res.StoreGo), pairedGoBlock)
+	}
+}
+
+func TestCmdLowererGoOnlyWhenNoStoredFunctions(t *testing.T) {
+	t.Parallel()
+	cmd := NewCmdLowerer(writePairedScript(t, "/paired2.sh"))
+	res, err := cmd.Lower(context.Background(), postgresLowerRequest(false))
+	if err != nil {
+		t.Fatalf("Lower failed: %v", err)
+	}
+	if len(res.ProcSQL) != 0 {
+		t.Fatalf("ProcSQL = %q, want nil/empty when SupportsStoredFunctions=false", string(res.ProcSQL))
+	}
+	if strings.TrimSpace(string(res.StoreGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo mismatch:\n got: %q\nwant: %q", string(res.StoreGo), pairedGoBlock)
+	}
+}
+
+func TestExtractPairedSourceSQLFollowedByBareBlock(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{
+			name:    "prose between sql and bare block",
+			content: "SQL first:\n\n```sql\n" + pairedSQLBlock + "\n```\n\nSome explanation between the blocks.\n\n```\n" + pairedGoBlock + "\n```\n",
+		},
+		{
+			name:    "blank line between sql and bare block",
+			content: "```sql\n" + pairedSQLBlock + "\n```\n\n```\n" + pairedGoBlock + "\n```\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			storeGo, procSQL := extractPairedSource(tc.content, true)
+			if strings.TrimSpace(string(procSQL)) != pairedSQLBlock {
+				t.Fatalf("ProcSQL mismatch:\n got: %q\nwant: %q", string(procSQL), pairedSQLBlock)
+			}
+			if strings.TrimSpace(string(storeGo)) != pairedGoBlock {
+				t.Fatalf("StoreGo mismatch (must be bare block, not prose between sql and bare):\n got: %q\nwant: %q", string(storeGo), pairedGoBlock)
+			}
+		})
+	}
+}
+
+func TestExtractPairedSourceMultipleSQLBlocks(t *testing.T) {
+	t.Parallel()
+	const sql1 = "CREATE OR REPLACE FUNCTION f_one() RETURNS void AS $$ BEGIN END; $$ LANGUAGE plpgsql;"
+	const sql2 = "CREATE OR REPLACE FUNCTION f_two() RETURNS void AS $$ BEGIN END; $$ LANGUAGE plpgsql;"
+	content := "```sql\n" + sql1 + "\n```\n\n```go\n" + pairedGoBlock + "\n```\n\n```sql\n" + sql2 + "\n```\n"
+	storeGo, procSQL := extractPairedSource(content, true)
+	wantSQL := sql1 + "\n\n" + sql2
+	if string(procSQL) != wantSQL {
+		t.Fatalf("ProcSQL mismatch:\n got: %q\nwant: %q", string(procSQL), wantSQL)
+	}
+	if strings.TrimSpace(string(storeGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo mismatch:\n got: %q\nwant: %q", string(storeGo), pairedGoBlock)
+	}
+	// Multiple sql blocks must remain nil/empty when stored functions unsupported.
+	storeGo, procSQL = extractPairedSource(content, false)
+	if len(procSQL) != 0 {
+		t.Fatalf("ProcSQL = %q, want nil/empty when unsupported", string(procSQL))
+	}
+	if strings.TrimSpace(string(storeGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo (unsupported) mismatch: %q", string(storeGo))
+	}
+}
+
+func TestExtractPairedSourceInlineTripleBackticksInProse(t *testing.T) {
+	t.Parallel()
+	content := "Use ```go blocks for the wrapper and ```sql blocks for SQL.\n\n```go\n" + pairedGoBlock + "\n```\nTrailing prose mentions ```sql inline too.\n\n```sql\n" + pairedSQLBlock + "\n```\n"
+	storeGo, procSQL := extractPairedSource(content, true)
+	if strings.TrimSpace(string(storeGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo mismatch:\n got: %q\nwant: %q", string(storeGo), pairedGoBlock)
+	}
+	if strings.TrimSpace(string(procSQL)) != pairedSQLBlock {
+		t.Fatalf("ProcSQL mismatch:\n got: %q\nwant: %q", string(procSQL), pairedSQLBlock)
+	}
+}
+
+func TestExtractPairedSourceUppercaseSQLTag(t *testing.T) {
+	t.Parallel()
+	content := "```SQL\n" + pairedSQLBlock + "\n```\n\n```GO\n" + pairedGoBlock + "\n```\n"
+	storeGo, procSQL := extractPairedSource(content, true)
+	if strings.TrimSpace(string(procSQL)) != pairedSQLBlock {
+		t.Fatalf("ProcSQL mismatch for uppercase SQL tag:\n got: %q\nwant: %q", string(procSQL), pairedSQLBlock)
+	}
+	if strings.TrimSpace(string(storeGo)) != pairedGoBlock {
+		t.Fatalf("StoreGo mismatch for uppercase GO tag:\n got: %q\nwant: %q", string(storeGo), pairedGoBlock)
 	}
 }
 

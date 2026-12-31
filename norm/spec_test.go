@@ -255,6 +255,33 @@ func TestParseSpecValidationErrors(t *testing.T) {
 			wantErr: "ghost",
 		},
 		{
+			name: "op error invalid identifier",
+			jsonc: `{
+				"module": "m",
+				"tables": { "t": { "columns": { "id": { "type": "text", "primary_key": true } } } },
+				"operations": { "op": { "kind": "write", "custom": true, "errors": ["bad-error"] } }
+			}`,
+			wantErr: "error",
+		},
+		{
+			name: "op error duplicate entry",
+			jsonc: `{
+				"module": "m",
+				"tables": { "t": { "columns": { "id": { "type": "text", "primary_key": true } } } },
+				"operations": { "op": { "kind": "write", "custom": true, "errors": ["InsufficientFunds", "InsufficientFunds"] } }
+			}`,
+			wantErr: "duplicate",
+		},
+		{
+			name: "op error empty entry",
+			jsonc: `{
+				"module": "m",
+				"tables": { "t": { "columns": { "id": { "type": "text", "primary_key": true } } } },
+				"operations": { "op": { "kind": "write", "custom": true, "errors": [""] } }
+			}`,
+			wantErr: "error",
+		},
+		{
 			name: "trailing garbage after JSON object",
 			jsonc: `{
 				"module": "m",
@@ -274,5 +301,84 @@ func TestParseSpecValidationErrors(t *testing.T) {
 				t.Errorf("error %q does not contain %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestCanonicalSpecHashChangesWithOperationErrors(t *testing.T) {
+	makeSpec := func(errs []string) norm.Spec {
+		return norm.Spec{
+			Module:  "ledger",
+			Targets: []string{"postgres"},
+			Tables: map[string]norm.Table{
+				"accounts": {Columns: map[string]norm.Column{
+					"id": {Type: norm.TypeText, PrimaryKey: true, NotNull: true},
+				}},
+			},
+			Operations: map[string]norm.Operation{
+				"transfer": {Kind: norm.OpWrite, Custom: true, Targets: []string{"postgres"}, Errors: errs},
+			},
+		}
+	}
+	base, err := norm.CanonicalSpecHash(makeSpec([]string{"InsufficientFunds", "AccountNotFound"}))
+	if err != nil {
+		t.Fatalf("CanonicalSpecHash: %v", err)
+	}
+	changed, err := norm.CanonicalSpecHash(makeSpec([]string{"InsufficientFunds"}))
+	if err != nil {
+		t.Fatalf("CanonicalSpecHash changed: %v", err)
+	}
+	if changed == base {
+		t.Fatal("CanonicalSpecHash must change when only Operation.Errors changes")
+	}
+	reordered, err := norm.CanonicalSpecHash(makeSpec([]string{"AccountNotFound", "InsufficientFunds"}))
+	if err != nil {
+		t.Fatalf("CanonicalSpecHash reordered: %v", err)
+	}
+	if reordered == base {
+		t.Fatal("CanonicalSpecHash must change when Operation.Errors order changes")
+	}
+	none, err := norm.CanonicalSpecHash(makeSpec(nil))
+	if err != nil {
+		t.Fatalf("CanonicalSpecHash none: %v", err)
+	}
+	if none == base {
+		t.Fatal("CanonicalSpecHash must change when Operation.Errors is removed")
+	}
+}
+
+func TestParseSpecOperationErrorsValid(t *testing.T) {
+	input := []byte(`{
+		"module": "ledger",
+		"targets": ["postgres"],
+		"tables": { "accounts": { "columns": { "id": { "type": "text", "primary_key": true } } } },
+		"operations": {
+			"transfer": {
+				"kind": "write",
+				"custom": true,
+				"targets": ["postgres"],
+				"errors": ["InsufficientFunds", "AccountNotFound"]
+			}
+		}
+	}`)
+	spec, err := norm.ParseSpec(input)
+	if err != nil {
+		t.Fatalf("ParseSpec returned unexpected error: %v", err)
+	}
+	got := spec.Operations["transfer"].Errors
+	want := []string{"InsufficientFunds", "AccountNotFound"}
+	if len(got) != len(want) {
+		t.Fatalf("Errors = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("Errors = %v, want %v", got, want)
+		}
+	}
+	// Also validation via ValidateSpec (duplicate same error on another op is allowed, per-op only).
+	spec.Operations["transfer"] = norm.Operation{
+		Kind: norm.OpWrite, Custom: true, Errors: []string{"bad name"},
+	}
+	if err := norm.ValidateSpec(spec); err == nil {
+		t.Fatal("expected ValidateSpec to reject invalid error identifier")
 	}
 }
