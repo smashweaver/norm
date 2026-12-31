@@ -6,9 +6,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -16,6 +18,7 @@ import (
 	"github.com/smashweaver/norm/engines/sqlite"
 	"github.com/smashweaver/norm/lowerer"
 	"github.com/smashweaver/norm/norm"
+	"github.com/smashweaver/norm/transfer"
 )
 
 var version = "dev"
@@ -42,6 +45,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return runCompile(args[1:], stdout, stderr)
 	case "verify":
 		return runVerify(args[1:], stdout, stderr)
+	case "transfer-data":
+		return runTransferData(args[1:], stdout, stderr)
 	default:
 		_, _ = fmt.Fprintf(stderr, "norm: unknown command %q\n", args[0])
 		printUsage(stderr)
@@ -51,7 +56,261 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Usage: norm <command> [flags]")
-	_, _ = fmt.Fprintln(w, "Commands: init, diff, compile, verify, version")
+	_, _ = fmt.Fprintln(w, "Commands: init, diff, compile, verify, transfer-data, version")
+}
+
+// runTransferData implements `norm transfer-data`: a credential-safe,
+// parity-verified cutover of every module table from a read-only SQLite source
+// into a PostgreSQL target, in foreign-key topological order.
+func runTransferData(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("transfer-data", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "module directory containing norm.jsonc")
+	fromSQLite := fs.String("from-sqlite", "", "path to the source SQLite database file")
+	toPostgres := fs.String("to-postgres", "", "target PostgreSQL connection string (or set NORM_POSTGRES_DSN)")
+	batchSize := fs.Int("batch-size", 250, "rows per INSERT batch (must be > 0)")
+	dryRun := fs.Bool("dry-run", false, "validate and print the transfer plan without writing")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(stderr, "norm transfer-data: unexpected positional arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	if strings.TrimSpace(*fromSQLite) == "" {
+		_, _ = fmt.Fprintf(stderr, "norm transfer-data: --from-sqlite is required\n")
+		return 2
+	}
+	pgDSN := strings.TrimSpace(*toPostgres)
+	if pgDSN == "" {
+		pgDSN = strings.TrimSpace(os.Getenv("NORM_POSTGRES_DSN"))
+	}
+	if pgDSN == "" {
+		_, _ = fmt.Fprintf(stderr, "norm transfer-data: --to-postgres is required (or set the NORM_POSTGRES_DSN environment variable)\n")
+		return 2
+	}
+	if *batchSize <= 0 {
+		_, _ = fmt.Fprintf(stderr, "norm transfer-data: --batch-size must be > 0, got %d\n", *batchSize)
+		return 2
+	}
+
+	specPath := filepath.Join(*dir, "norm.jsonc")
+	specBytes, err := os.ReadFile(specPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "norm transfer-data: %v\n", err)
+		return 1
+	}
+	spec, err := norm.ParseSpec(specBytes)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "norm transfer-data: %v\n", err)
+		return 1
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	opts := transfer.Options{
+		Spec:        spec,
+		SQLitePath:  *fromSQLite,
+		PostgresDSN: pgDSN,
+		BatchSize:   *batchSize,
+	}
+	// Never interpolate the raw DSN (and any password it carries) into output:
+	// summaries and errors only ever show the redacted form.
+	redacted := transfer.RedactDSN(pgDSN)
+
+	if *dryRun {
+		plan, err := transfer.DryRun(ctx, opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "norm transfer-data: %s (target postgres: %s)\n", sanitizeTransferError(err, pgDSN, redacted), redacted)
+			return 1
+		}
+		_, _ = fmt.Fprintf(stdout, "norm transfer-data: dry-run plan\n")
+		_, _ = fmt.Fprintf(stdout, "  source sqlite: %s\n", *fromSQLite)
+		_, _ = fmt.Fprintf(stdout, "  target postgres: %s\n", redacted)
+		_, _ = fmt.Fprintf(stdout, "  batch size: %d\n", *batchSize)
+		_, _ = fmt.Fprintf(stdout, "  tables (%d, transfer order):\n", len(plan.Tables))
+		for _, tc := range plan.Tables {
+			_, _ = fmt.Fprintf(stdout, "    %s: %d rows\n", tc.Table, tc.Rows)
+		}
+		_, _ = fmt.Fprintf(stdout, "  total rows: %d (dry-run: 0 rows written)\n", plan.TotalRows)
+		return 0
+	}
+
+	report, err := transfer.Transfer(ctx, opts)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "norm transfer-data: %s (target postgres: %s)\n", sanitizeTransferError(err, pgDSN, redacted), redacted)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "norm transfer-data: transferred %d rows across %d tables into %s\n",
+		report.TotalRows, len(report.Tables), redacted)
+	for _, tc := range report.Tables {
+		_, _ = fmt.Fprintf(stdout, "  %s: %d rows\n", tc.Table, tc.Rows)
+	}
+	_, _ = fmt.Fprintf(stdout, "norm transfer-data: parity verified\n")
+	return 0
+}
+
+// sanitizeTransferError scrubs every credential-bearing form of pgDSN from err:
+// the raw DSN itself, its %q-quoted form (url.Parse and driver errors quote the
+// DSN), and any raw password token extracted from pgDSN (URL userinfo password
+// and password/pass/pgpassword query values, URL-escaped and percent-decoded;
+// keyword/value password value). DSN forms are replaced with redacted, password
+// tokens with REDACTED, so no driver or net/url error can ever echo the raw
+// password.
+func sanitizeTransferError(err error, pgDSN, redacted string) string {
+	if err == nil {
+		return ""
+	}
+	safe := err.Error()
+	safe = strings.ReplaceAll(safe, pgDSN, redacted)
+	safe = strings.ReplaceAll(safe, strconv.Quote(pgDSN), redacted)
+	for _, token := range passwordTokens(pgDSN) {
+		safe = strings.ReplaceAll(safe, token, "REDACTED")
+		if quoted := strconv.Quote(token); quoted != token {
+			safe = strings.ReplaceAll(safe, quoted, "REDACTED")
+		}
+	}
+	return safe
+}
+
+// passwordTokens extracts every raw password token carried by pgDSN so
+// sanitizeTransferError can scrub it from error output.
+func passwordTokens(pgDSN string) []string {
+	lower := strings.ToLower(pgDSN)
+	var tokens []string
+	seen := make(map[string]bool)
+	add := func(t string) {
+		t = strings.TrimSpace(t)
+		if t == "" || seen[t] {
+			return
+		}
+		seen[t] = true
+		tokens = append(tokens, t)
+	}
+
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		var prefix string
+		switch {
+		case strings.HasPrefix(lower, "postgres://"):
+			prefix = "postgres://"
+		case strings.HasPrefix(lower, "postgresql://"):
+			prefix = "postgresql://"
+		}
+		rest := pgDSN[len(prefix):]
+		// Userinfo password: user:pass@... (escaped form as it appears).
+		if at := strings.IndexByte(rest, '@'); at >= 0 {
+			if userinfo := rest[:at]; strings.ContainsRune(userinfo, ':') {
+				raw := strings.SplitN(userinfo, ":", 2)[1]
+				add(raw)
+				if unescaped := unescapeOr(raw); unescaped != raw {
+					add(unescaped)
+				}
+			}
+		}
+		// Query password values: up to & or #.
+		if qStart := strings.IndexByte(rest, '?'); qStart >= 0 {
+			query := rest[qStart+1:]
+			if hash := strings.IndexByte(query, '#'); hash >= 0 {
+				query = query[:hash]
+			}
+			for _, pair := range strings.Split(query, "&") {
+				key, value, ok := strings.Cut(pair, "=")
+				if !ok || !isPasswordKey(key) {
+					continue
+				}
+				add(value)
+				if unescaped := unescapeOr(value); unescaped != value {
+					add(unescaped)
+				}
+			}
+		}
+	} else {
+		add(keywordPasswordValue(pgDSN))
+	}
+	return tokens
+}
+
+func unescapeOr(s string) string {
+	if u, err := url.QueryUnescape(s); err == nil {
+		return u
+	}
+	return s
+}
+
+// keywordPasswordValue returns the first password/pass/pgpassword value from a
+// keyword/value DSN, scanned quote-aware like transfer.redactKeywordDSN so
+// single-quoted values containing spaces and escaped \' or \\ sequences are
+// extracted whole.
+func keywordPasswordValue(dsn string) string {
+	i, n := 0, len(dsn)
+	for i < n {
+		for i < n && isSpace(dsn[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		pairStart := i
+		keyEnd := -1
+		inQuote := false
+		for i < n {
+			ch := dsn[i]
+			switch {
+			case inQuote:
+				if ch == '\\' && i+1 < n && (dsn[i+1] == '\'' || dsn[i+1] == '\\') {
+					i += 2
+					continue
+				}
+				if ch == '\'' {
+					inQuote = false
+				}
+				i++
+			case ch == '\'':
+				inQuote = true
+				i++
+			case isSpace(ch):
+				goto pairEnd
+			case ch == '=' && keyEnd < 0:
+				keyEnd = i
+				i++
+			default:
+				i++
+			}
+		}
+	pairEnd:
+		pair := dsn[pairStart:i]
+		if keyEnd >= 0 && isPasswordKey(pair[:keyEnd-pairStart]) {
+			val := pair[keyEnd-pairStart+1:]
+			if len(val) >= 2 && val[0] == '\'' && val[len(val)-1] == '\'' {
+				val = val[1 : len(val)-1]
+			}
+			var b strings.Builder
+			for j := 0; j < len(val); j++ {
+				if val[j] == '\\' && j+1 < len(val) && (val[j+1] == '\'' || val[j+1] == '\\') {
+					j++
+					b.WriteByte(val[j])
+					continue
+				}
+				b.WriteByte(val[j])
+			}
+			return b.String()
+		}
+	}
+	return ""
+}
+
+func isPasswordKey(key string) bool {
+	switch strings.ToLower(key) {
+	case "password", "pass", "pgpassword":
+		return true
+	}
+	return false
+}
+
+func isSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
 }
 
 // newRegistry builds the target-engine registry with the native SQLite engine

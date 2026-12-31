@@ -2,7 +2,7 @@
 
 **Build-time declarative data compiler for Go ("Not an ORM")** — turns small module data contracts into verified, native SQLite and PostgreSQL code.
 
-> **Status:** Early development (pre-alpha). The Go module skeleton and `norm version` command are in place; the compiler core, database engines, and data-migration command are under active implementation.
+> **Status:** Standalone build-time data compiler. `norm init | diff | compile | verify | transfer-data | version` are implemented: the standard-library compiler core (`norm/`), native SQLite and PostgreSQL engines with embedded PostgreSQL 18 verification sandboxes, paired stored-function lowering for PostgreSQL, and the read-only SQLite-to-PostgreSQL `norm transfer-data` cutover command.
 
 ---
 
@@ -100,7 +100,7 @@ The build-time pipeline runs six stages:
 5. **Run the mandatory verification sandbox** (replaying prior migrations with seed rows, checking golden behavior, verifying isolation, and running `go test -race` under contention). Any failure aborts with zero files written.
 6. **Write & commit** static migrations, Go standard-library store code, `schema.lock.json`, and a versioned `gen/manifest.json`.
 
-### Generated Module Layout (Target)
+### Generated Module Layout
 
 ```text
 internal/<module>/
@@ -123,12 +123,14 @@ Keeping generated stores inside `internal/<module>/internal/store/` lets the Go 
 ## Repository Layout
 
 ```text
-cmd/norm/           # Command-line entry point
+cmd/norm/           # Command-line entry point (init, diff, compile, verify, transfer-data, version)
 norm/               # Pure Go standard-library compiler core (zero database driver imports)
 engines/            # Pluggable database engines and ephemeral verification sandboxes
-  sqlite/           # Native SQLite engine (in progress)
+  sqlite/           # Native SQLite engine
+  postgres/         # Native PostgreSQL engine (embedded PostgreSQL 18 verification sandbox)
 internal/sqlsplit/  # Statement splitter for migration replay
-lowerer/            # Optional build-time AI lowering adapter and content-hash cache
+lowerer/            # Optional build-time lowering adapter and content-hash cache
+transfer/           # Read-only SQLite-to-PostgreSQL data transfer and parity verification
 docs/tasks/         # Engineering task contracts
 ```
 
@@ -146,13 +148,52 @@ go test ./...
 go run ./cmd/norm version
 ```
 
+**Example: compile, verify, and dry-run a SQLite-to-PostgreSQL cutover:**
+
+```bash
+# 1. Scaffold a module contract in the SQLite source directory.
+go run ./cmd/norm init --module crm --dir ./crm-sqlite
+# 2. Share the same contract with the PostgreSQL target directory: one module
+#    directory holds exactly one migrations/ and schema.lock.json, so each
+#    target engine is compiled and verified in its own directory.
+mkdir -p ./crm-postgres && cp ./crm-sqlite/norm.jsonc ./crm-postgres/
+# 3. Edit both norm.jsonc files (tables targeting sqlite and postgres).
+# 4. Compile and verify each engine offline in its own directory (embedded
+#    PostgreSQL 18 sandbox for the postgres target).
+go run ./cmd/norm compile --dir ./crm-sqlite --target sqlite
+go run ./cmd/norm compile --dir ./crm-postgres --target postgres
+go run ./cmd/norm verify --dir ./crm-sqlite --target sqlite
+go run ./cmd/norm verify --dir ./crm-postgres --target postgres
+# 5. Credential-safe dry-run cutover plan: validates the contract, opens the
+#    SQLite source read-only, checks every PostgreSQL target table is empty,
+#    and prints planned table order and row counts without writing a row.
+NORM_POSTGRES_DSN="postgres://appuser:pass@127.0.0.1:5432/crm?sslmode=disable" \
+  go run ./cmd/norm transfer-data --dir ./crm-postgres --from-sqlite ./crm-sqlite/crm.db --dry-run
+# 6. Atomic transfer with mandatory in-transaction parity verification.
+NORM_POSTGRES_DSN="postgres://appuser:pass@127.0.0.1:5432/crm?sslmode=disable" \
+  go run ./cmd/norm transfer-data --dir ./crm-postgres --from-sqlite ./crm-sqlite/crm.db
+```
+
+**Commands:**
+
+| Command | Purpose |
+|---------|---------|
+| `norm init` | Scaffold a `norm.jsonc` module data contract |
+| `norm diff` | Deterministic schema diff vs the committed `schema.lock.json` |
+| `norm compile` | Emit engine-native migrations and standard-library store code, verified on a real ephemeral database before anything is written |
+| `norm verify` | Fully offline content-hash check and tests of committed module artifacts |
+| `norm transfer-data` | Read-only SQLite → PostgreSQL cutover in foreign-key order with in-transaction parity verification |
+| `norm version` | Print the `norm` version |
+
+**Supported targets:** `sqlite` and `postgres` (PostgreSQL 18, including native `BIGINT`, `JSONB`, `TIMESTAMPTZ`, and `BYTEA` mappings plus paired stored-function lowering).
+
 ---
 
 ## Roadmap
 
-- [ ] **Wave 1 — Core Compiler, SQLite Engine, & Command-Line Tool:** `norm/` standard-library core (`norm.jsonc` parser, deterministic differ, `schema.lock.json`, destructive-drop refusal, foreign-key topological sort, `Engine` registry), native SQLite engine with mandatory concurrency verifier, direct `net/http` build-time lowering adapter, and `norm init | diff | compile | verify | version`.
-- [ ] **Wave 2 — PostgreSQL Engine:** Native PostgreSQL migrations (`BIGINT`, `JSONB`, `TIMESTAMPTZ`), paired stored functions (`CREATE OR REPLACE FUNCTION`, single-pass `ORDER BY id FOR UPDATE`, custom error-code mapping with zero driver imports in the Go caller), additive Day-2 function updates, and embedded PostgreSQL verification.
-- [ ] **Wave 3 — Brownfield Data Migration (`norm transfer-data`):** Read-only SQLite-to-PostgreSQL live data transfer in foreign-key topological order inside a single atomic transaction with mandatory count, sum, null, type, and row-by-row parity verification.
+- [x] **Wave 1 — Core Compiler, SQLite Engine, & Command-Line Tool:** `norm/` standard-library core (`norm.jsonc` parser, deterministic differ, `schema.lock.json`, destructive-drop refusal, foreign-key topological sort, `Engine` registry), native SQLite engine with mandatory concurrency verifier, direct `net/http` build-time lowering adapter, and `norm init | diff | compile | verify | version`.
+- [x] **Wave 2 — PostgreSQL Engine:** Native PostgreSQL migrations (`BIGINT`, `JSONB`, `TIMESTAMPTZ`), paired stored functions (`CREATE OR REPLACE FUNCTION`, single-pass `ORDER BY id FOR UPDATE`, custom error-code mapping with zero driver imports in the Go caller), additive Day-2 function updates, and embedded PostgreSQL 18 verification.
+- [x] **Wave 3 — Brownfield Data Migration (`norm transfer-data`):** Read-only SQLite-to-PostgreSQL live data transfer in foreign-key topological order inside a single atomic transaction with mandatory count, arbitrary-precision sum, null, native-type, and row-by-row parity verification, exposed via `norm transfer-data` (`--dir`, `--from-sqlite`, `--to-postgres`, `--batch-size`, `--dry-run`) without leaking database credentials in output.
 
 ---
 
