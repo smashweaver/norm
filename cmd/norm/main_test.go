@@ -270,6 +270,97 @@ func TestStoreConstructsStandalone(t *testing.T) {
 	}
 }
 
+func TestCLIPostgresWorkflowEndToEnd(t *testing.T) {
+	t.Setenv("NORM_API_KEY", "")
+	t.Setenv("NORM_API_BASE", "")
+	t.Setenv("NORM_MODEL", "")
+
+	appDir := t.TempDir()
+	specPath := filepath.Join(appDir, "norm.jsonc")
+	spec := `{
+  "module": "pgitems",
+  "targets": ["postgres"],
+  "tables": {
+    "items": {
+      "columns": {
+        "id": { "type": "text", "primary_key": true, "not_null": true },
+        "name": { "type": "text", "not_null": true },
+        "score": { "type": "int" },
+        "meta": { "type": "json", "not_null": true },
+        "seen_at": { "type": "timestamp" },
+        "data": { "type": "blob" }
+      }
+    }
+  }
+}
+`
+	if err := os.WriteFile(specPath, []byte(spec), 0o644); err != nil {
+		t.Fatalf("write postgres spec: %v", err)
+	}
+
+	var stdout, stderr bytes.Buffer
+	if code := run([]string{"diff", "--dir", appDir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("norm diff (postgres) failed (code %d): stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "items") {
+		t.Fatalf("expected diff output to mention items table, got %q", stdout.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"compile", "--dir", appDir, "--target", "postgres"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("norm compile --target postgres failed (code %d): stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "postgres") {
+		t.Fatalf("expected compile output to mention postgres, got %q", stdout.String())
+	}
+
+	mig1Path := filepath.Join(appDir, "migrations", "0001_init.sql")
+	storePath := filepath.Join(appDir, "internal", "store", "store.go")
+	lockPath := filepath.Join(appDir, "schema.lock.json")
+	manifestPath := filepath.Join(appDir, "gen", "manifest.json")
+	mig1Day1 := mustReadFile(t, mig1Path)
+	if !strings.Contains(string(mig1Day1), "JSONB") {
+		t.Fatalf("expected postgres JSONB column type in migration, got:\n%s", mig1Day1)
+	}
+	storeDay1 := mustReadFile(t, storePath)
+	lockDay1 := mustReadFile(t, lockPath)
+	manifestDay1 := mustReadFile(t, manifestPath)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"compile", "--dir", appDir, "--target", "postgres"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("cached norm compile --target postgres failed (code %d): stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(strings.ToLower(stdout.String()), "cached") {
+		t.Fatalf("expected cached compile output, got stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+	assertBytesEqual(t, "0001_init.sql", mustReadFile(t, mig1Path), mig1Day1)
+	assertBytesEqual(t, "store.go", mustReadFile(t, storePath), storeDay1)
+	assertBytesEqual(t, "schema.lock.json", mustReadFile(t, lockPath), lockDay1)
+	assertBytesEqual(t, "manifest.json", mustReadFile(t, manifestPath), manifestDay1)
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", "--dir", appDir, "--target", "postgres"}, &stdout, &stderr); code != 0 {
+		t.Fatalf("norm verify --target postgres failed (code %d): stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+
+	if err := os.WriteFile(storePath, append(append([]byte{}, storeDay1...), []byte("\n// hand edit\n")...), 0o644); err != nil {
+		t.Fatalf("hand-edit store.go: %v", err)
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"verify", "--dir", appDir, "--target", "postgres"}, &stdout, &stderr); code == 0 {
+		t.Fatalf("expected norm verify --target postgres to fail after hand-editing store.go, got exit 0")
+	}
+	if err := os.WriteFile(storePath, storeDay1, 0o644); err != nil {
+		t.Fatalf("restore store.go: %v", err)
+	}
+
+	assertStdlibOnlyImports(t, storeDay1)
+}
+
 func assertStdlibOnlyImports(t *testing.T, src []byte) {
 	t.Helper()
 	fset := token.NewFileSet()

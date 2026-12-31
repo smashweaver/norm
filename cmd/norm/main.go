@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/smashweaver/norm/engines/postgres"
 	"github.com/smashweaver/norm/engines/sqlite"
 	"github.com/smashweaver/norm/lowerer"
 	"github.com/smashweaver/norm/norm"
@@ -53,8 +54,12 @@ func printUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "Commands: init, diff, compile, verify, version")
 }
 
-func newRegistry() *norm.Registry {
-	return norm.NewRegistry(sqlite.New())
+// newRegistry builds the target-engine registry with the native SQLite engine
+// plus the supplied PostgreSQL engine. The caller owns the PostgreSQL engine's
+// lifecycle and must Close it (stopping the embedded PostgreSQL sandbox)
+// before returning.
+func newRegistry(pgEngine *postgres.Engine) *norm.Registry {
+	return norm.NewRegistry(sqlite.New(), pgEngine)
 }
 
 func runInit(args []string, stdout, stderr io.Writer) int {
@@ -208,10 +213,17 @@ func runCompile(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	pgEngine := postgres.New()
+	defer func() {
+		if err := pgEngine.Close(); err != nil {
+			_, _ = fmt.Fprintf(stderr, "norm compile: close postgres sandbox: %v\n", err)
+		}
+	}()
+
 	report, err := norm.Compile(ctx, norm.CompileInput{
 		Dir:       *dir,
 		SpecBytes: specBytes,
-		Registry:  newRegistry(),
+		Registry:  newRegistry(pgEngine),
 		Lowerer:   low,
 		Options: norm.CompileOptions{
 			Target:           *target,
@@ -250,9 +262,16 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	pgEngine := postgres.New()
+	defer func() {
+		if err := pgEngine.Close(); err != nil {
+			_, _ = fmt.Fprintf(stderr, "norm verify: close postgres sandbox: %v\n", err)
+		}
+	}()
+
 	if err := norm.VerifyCommitted(ctx, norm.VerifyInput{
 		Dir:      *dir,
-		Registry: newRegistry(),
+		Registry: newRegistry(pgEngine),
 		Target:   *target,
 	}); err != nil {
 		_, _ = fmt.Fprintf(stderr, "norm verify: %v\n", err)
