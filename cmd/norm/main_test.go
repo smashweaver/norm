@@ -24,6 +24,7 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 
 	"github.com/smashweaver/norm/internal/sqlsplit"
+	"github.com/smashweaver/norm/version"
 )
 
 func TestCLIVersion(t *testing.T) {
@@ -34,8 +35,41 @@ func TestCLIVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit 0, got %d (stderr: %s)", code, stderr.String())
 	}
-	if !strings.Contains(stdout.String(), "norm ") {
-		t.Fatalf("expected version output starting with 'norm ', got %q", stdout.String())
+	want := "norm " + version.String() + "\n"
+	if got := stdout.String(); got != want {
+		t.Fatalf("expected exact version output %q, got %q", want, got)
+	}
+	if got := stdout.String(); got != "norm 0.1.0-alpha\n" {
+		t.Fatalf("expected alpha version output %q, got %q", "norm 0.1.0-alpha\n", got)
+	}
+	if !strings.Contains(stdout.String(), "alpha") {
+		t.Fatalf("expected version output to mention alpha, got %q", stdout.String())
+	}
+	if strings.Contains(stdout.String(), "dev") {
+		t.Fatalf("expected version output to never mention dev, got %q", stdout.String())
+	}
+}
+
+func TestCLIVersionLdflagsOverride(t *testing.T) {
+	t.Parallel()
+
+	bin := filepath.Join(t.TempDir(), "norm-ldflags-test")
+	build := exec.Command("go", "build",
+		"-ldflags", "-X github.com/smashweaver/norm/version.Version=0.1.0-alpha.9",
+		"-o", bin,
+		".",
+	)
+	build.Env = append(os.Environ(), "GOPROXY=off")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build with -ldflags failed: %v\n%s", err, string(out))
+	}
+
+	out, err := exec.Command(bin, "version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("compiled binary `version` failed: %v\n%s", err, string(out))
+	}
+	if got, want := string(out), "norm 0.1.0-alpha.9\n"; got != want {
+		t.Fatalf("expected exact ldflags version output %q, got %q", want, got)
 	}
 }
 

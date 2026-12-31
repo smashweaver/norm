@@ -19,9 +19,8 @@ import (
 	"github.com/smashweaver/norm/lowerer"
 	"github.com/smashweaver/norm/norm"
 	"github.com/smashweaver/norm/transfer"
+	"github.com/smashweaver/norm/version"
 )
-
-var version = "dev"
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -35,7 +34,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch args[0] {
 	case "version":
-		_, _ = fmt.Fprintf(stdout, "norm %s\n", version)
+		_, _ = fmt.Fprintf(stdout, "norm %s\n", version.String())
 		return 0
 	case "init":
 		return runInit(args[1:], stdout, stderr)

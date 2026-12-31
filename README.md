@@ -2,7 +2,7 @@
 
 **Build-time declarative data compiler for Go ("Not an ORM")** — turns small module data contracts into verified, native SQLite and PostgreSQL code.
 
-> **Status:** Standalone build-time data compiler. `norm init | diff | compile | verify | transfer-data | version` are implemented: the standard-library compiler core (`norm/`), native SQLite and PostgreSQL engines with embedded PostgreSQL 18 verification sandboxes, paired stored-function lowering for PostgreSQL, and the read-only SQLite-to-PostgreSQL `norm transfer-data` cutover command.
+> **Status: Alpha (`0.1.0-alpha`).** Standalone build-time data compiler. `norm init | diff | compile | verify | transfer-data | version` are implemented: the standard-library compiler core (`norm/`), native SQLite and PostgreSQL engines with embedded PostgreSQL 18 verification sandboxes, paired stored-function lowering for PostgreSQL, and the read-only SQLite-to-PostgreSQL `norm transfer-data` cutover command. Until a release is tagged, `norm version` reports `0.1.0-alpha`.
 
 ---
 
@@ -146,6 +146,10 @@ Requires Go `1.27.5+` (matching `go.mod`).
 go vet ./...
 go test ./...
 go run ./cmd/norm version
+# norm 0.1.0-alpha
+
+# Release build with an explicit version override:
+go build -ldflags "-X github.com/smashweaver/norm/version.Version=0.1.0-alpha.1" ./cmd/norm
 ```
 
 **Example: compile, verify, and dry-run a SQLite-to-PostgreSQL cutover:**
